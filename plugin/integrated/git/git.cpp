@@ -20,14 +20,22 @@ static asIScriptEngine* g_ScriptEngine = NULL;
 int nvgt_git_default_match_callback(const char* path, const char* matched, void* payload) {
 	nvgt_git_repository* repo = (nvgt_git_repository*)payload;
 	if (!repo->match_callback) return 0;
+	// The arguments are the callback's three, from 0 (repo, path, user_data): they were set from 1, so the repository went in for the
+	// path, the path for the user data, and the user data nowhere. The matched pathspec isn't passed: it was copied with the length of
+	// the path, reading past its end.
+	// The path's copy is made before the nested state is pushed, and its std::bad_alloc (no memory left) ends the operation as a failed
+	// callback does: thrown after PushState(), it left the script's context running the callback's frames for its own, and it went
+	// through libgit2, whose C code has no way to let a C++ exception through (std::terminate, or worse), to add_all() and the rest.
+	std::string path_str;
+	try {
+		path_str = path ? path : "";
+	} catch (...) {
+		return GIT_EUSER;
+	}
 	asIScriptContext* ACtx = asGetActiveContext();
 	bool new_context = !ACtx || ACtx->PushState() < 0;
 	asIScriptContext* ctx = new_context ? g_ScriptEngine->RequestContext() : ACtx;
 	if (!ctx) return GIT_EUSER;
-	// The arguments are the callback's three, from 0 (repo, path, user_data): they were set from 1, so the repository went in for the
-	// path, the path for the user data, and the user data nowhere. The matched pathspec isn't passed: it was copied with the length of
-	// the path, reading past its end.
-	std::string path_str(path ? path : "");
 	int ret = GIT_EUSER;
 	if (ctx->Prepare(repo->match_callback) >= 0 && ctx->SetArgObject(0, repo) >= 0 && ctx->SetArgAddress(1, &path_str) >= 0 && ctx->SetArgAddress(2, &repo->match_callback_payload) >= 0) {
 		// A nested execution can't be left suspended (a sleep() or yield() of the context manager in the callback): popped while
