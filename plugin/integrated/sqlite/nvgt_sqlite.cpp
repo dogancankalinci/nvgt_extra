@@ -277,7 +277,11 @@ int sqlite3DB::close() {
 int sqlite3DB::open(const std::string& filename, int mode) {
 	init_sqlite(); // The extensions are registered for this connection too: only the constructor without a file name registered them.
 	if (db) close(); // A database already open was overwritten without being closed, and stayed open.
-	return sqlite3_open_v2(filename.c_str(), &db, mode, NULL);
+	int ret = sqlite3_open_v2(filename.c_str(), &db, mode, NULL);
+	// sqlite3_open_v2() gives a handle even when it fails, which every call then refuses (it is closed as an open one is); the database
+	// read as active.
+	open_failed = ret != SQLITE_OK;
+	return ret;
 }
 sqlite3statement* sqlite3DB::prepare(const std::string& statement, int* statement_tail) {
 	sqlite3_stmt* st = NULL;

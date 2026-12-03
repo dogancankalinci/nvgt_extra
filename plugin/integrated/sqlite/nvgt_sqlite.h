@@ -94,6 +94,7 @@ public:
 	asIScriptFunction* authorizer;
 	std::string authorizer_user_data;
 	sqlite3* db;
+	bool open_failed = false; // The handle in db is one sqlite3_open_v2() gave as it failed, see open().
 	std::shared_ptr<sqlite3db_link> link;
 	sqlite3DB();
 	sqlite3DB(const std::string& filename, int mode = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
@@ -111,7 +112,7 @@ public:
 	void set_last_insert_rowid(asINT64 val);
 	int get_last_error();
 	std::string get_last_error_text();
-	bool active() { return db != NULL; }
+	bool active() { return db != NULL && !open_failed; }
 };
 
 void RegisterSqlite3(asIScriptEngine* engine);
