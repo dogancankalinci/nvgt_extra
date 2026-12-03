@@ -50,6 +50,7 @@ class nvgt_git_repository {
 	nvgt_git_repository_handle* begin_callback_operation(asIScriptFunction* match_callback, const std::string& match_callback_payload);
 	nvgt_git_repository_handle* begin_callback_walk(git_strarray& paths_list, CScriptArray* paths, asIScriptFunction* match_callback, const std::string& match_callback_payload); // see git.cpp
 	void end_callback_operation(nvgt_git_repository_handle* h);
+	void make_handle(); // see git.cpp
 public:
 	asIScriptFunction* match_callback;
 	std::string match_callback_payload;
@@ -118,7 +119,6 @@ class nvgt_git_repository_commit_iterator {
 public:
 	nvgt_git_repository_commit* commit;
 	nvgt_git_repository_commit_iterator(git_revwalk* w, nvgt_git_repository_handle* h, CScriptArray* path_filter, const std::string& author_filter, const std::string& message_filter, git_time_t min_time_filter, git_time_t max_time_filter, unsigned int start, unsigned int count) : ref_count(1), walker(w), dopts(GIT_DIFF_OPTIONS_INIT), pspec(NULL), author_filter(author_filter), message_filter(message_filter), min_time_filter(min_time_filter), max_time_filter(max_time_filter), start(start), count(count), current_entry(-1), inserted_entries(0), handle(h), commit(NULL) {
-		handle->add_ref();
 		if (path_filter && path_filter->GetSize() > 0) {
 			for (asUINT i = 0; i < path_filter->GetSize(); i++) path_strings.push_back(*(std::string*)path_filter->At(i));
 			for (std::string& p : path_strings) path_pointers.push_back(&p[0]);
@@ -126,6 +126,7 @@ public:
 			dopts.pathspec.count = path_pointers.size();
 			if (git_pathspec_new(&pspec, &dopts.pathspec)) pspec = NULL;
 		}
+		handle->add_ref(); // Last: a copy of the paths throwing std::bad_alloc left the reference taken for an iterator that was never made.
 	}
 	void add_ref() { asAtomicInc(ref_count); }
 	void release() { if (asAtomicDec(ref_count) < 1) { git_revwalk_free(walker); if (pspec) git_pathspec_free(pspec); if (commit) commit->release(); handle->release(); delete this; } }

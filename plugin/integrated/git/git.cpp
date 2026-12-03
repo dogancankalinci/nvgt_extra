@@ -85,12 +85,26 @@ void nvgt_git_repository::release() {
 		delete this;
 	}
 }
+// With no memory for the handle (std::bad_alloc) the repository read as open with none: add_all() and the rest with a callback, commit()
+// and commit_iterate() took a reference to it through the null pointer (a crash), and the repository and its index were never freed. They
+// are freed then, and the object is left closed, as after an open that failed, before the exception goes on to the script.
+void nvgt_git_repository::make_handle() {
+	try {
+		handle = new nvgt_git_repository_handle(repo, index);
+	} catch (...) {
+		if (index) git_index_free(index);
+		git_repository_free(repo);
+		index = NULL;
+		repo = NULL;
+		throw;
+	}
+}
 int nvgt_git_repository::open(const std::string& path) {
 	if (repo) return GIT_EEXISTS;
 	int ret = git_repository_open(&repo, path.c_str());
 	if (ret == GIT_OK) {
 		git_repository_index(&index, repo);
-		handle = new nvgt_git_repository_handle(repo, index);
+		make_handle();
 	} else repo = NULL;
 	return ret;
 }
@@ -99,9 +113,18 @@ int nvgt_git_repository::create(const std::string& path) {
 	int ret = git_repository_init(&repo, path.c_str(), false);
 	if (ret == GIT_OK) {
 		git_repository_index(&index, repo);
-		handle = new nvgt_git_repository_handle(repo, index);
+		make_handle();
 	} else repo = NULL;
 	return ret;
+}
+// The wrapper of a commit libgit2 gave, which is freed when the wrapper can't be made (std::bad_alloc): it was never freed.
+static nvgt_git_repository_commit* wrap_commit(git_commit* c, nvgt_git_repository_handle* h) {
+	try {
+		return new nvgt_git_repository_commit(c, h);
+	} catch (...) {
+		git_commit_free(c);
+		throw;
+	}
 }
 bool nvgt_git_repository::close() {
 	if (!index && !repo) return false;
@@ -280,7 +303,18 @@ nvgt_git_repository_commit* nvgt_git_repository::commit(const std::string& autho
 	r = git_commit_create_v(&commit_oid, repo, commit_ref.c_str(), signature_author, signature_committer, NULL, clean_message.ptr ? clean_message.ptr : message.c_str(), tree, parent ? 1 : 0, parent);
 	git_commit* commit;
 	nvgt_git_repository_commit* ret = NULL;
-	if (!r && !git_commit_lookup(&commit, repo, &commit_oid)) ret = new nvgt_git_repository_commit(commit, handle);
+	// What was made for the commit is freed when its wrapper can't be made (std::bad_alloc), before the exception goes on: it was never freed.
+	try {
+		if (!r && !git_commit_lookup(&commit, repo, &commit_oid)) ret = wrap_commit(commit, handle);
+	} catch (...) {
+		git_signature_free(signature_committer);
+		git_signature_free(signature_author);
+		git_tree_free(tree);
+		git_object_free(parent);
+		git_reference_free(ref);
+		if (clean_message.ptr) git_buf_dispose(&clean_message);
+		throw;
+	}
 	git_signature_free(signature_committer);
 	git_signature_free(signature_author);
 	git_tree_free(tree);
@@ -334,7 +368,7 @@ nvgt_git_repository_commit* nvgt_git_repository::commit_lookup(const std::string
 	if (!repo || git_oid_fromstr(&oid, id.c_str())) return NULL;
 	git_commit* c;
 	if (git_commit_lookup(&c, repo, &oid)) return NULL;
-	return new nvgt_git_repository_commit(c, handle);
+	return wrap_commit(c, handle);
 }
 nvgt_git_repository_commit_iterator* nvgt_git_repository::commit_iterate(CScriptArray* path_filter, const std::string& author_filter, const std::string& message_filter, git_time_t min_time_filter, git_time_t max_time_filter, unsigned int start, unsigned int count) {
 	git_revwalk* w = NULL;
@@ -345,7 +379,15 @@ nvgt_git_repository_commit_iterator* nvgt_git_repository::commit_iterate(CScript
 	git_revwalk_push_head(w);
 	// The iterator copies the paths, and the array, given as string[]@ for this function to let go of, is let go of here: it was kept
 	// for good, and the iterator pointed into its strings (which the script could still change or free).
-	nvgt_git_repository_commit_iterator* it = new nvgt_git_repository_commit_iterator(w, handle, path_filter, author_filter, message_filter, min_time_filter, max_time_filter, start, count);
+	// With no memory for the iterator or its copy of the paths (std::bad_alloc) the walker and the array were never let go of either.
+	nvgt_git_repository_commit_iterator* it;
+	try {
+		it = new nvgt_git_repository_commit_iterator(w, handle, path_filter, author_filter, message_filter, min_time_filter, max_time_filter, start, count);
+	} catch (...) {
+		git_revwalk_free(w);
+		if (path_filter) path_filter->Release();
+		throw;
+	}
 	if (path_filter) path_filter->Release();
 	return it;
 }
@@ -399,7 +441,7 @@ void nvgt_git_repository_commit::get_signatures() {
 nvgt_git_repository_commit* nvgt_git_repository_commit::get_parent(int idx) {
 	git_commit* c = NULL;
 	if (git_commit_parent(&c, commit, idx) != GIT_OK) return NULL;
-	return new nvgt_git_repository_commit(c, handle);
+	return wrap_commit(c, handle);
 }
 bool nvgt_git_repository_commit_iterator::next() {
 	git_oid c_oid;
@@ -458,8 +500,9 @@ bool nvgt_git_repository_commit_iterator::next() {
 		if (c) git_commit_free(c);
 		return false;
 	}
+	nvgt_git_repository_commit* found = wrap_commit(c, handle); // Before the current one is let go of, which is kept when it throws.
 	if (commit) commit->release();
-	commit = new nvgt_git_repository_commit(c, handle);
+	commit = found;
 	return true;
 }
 
