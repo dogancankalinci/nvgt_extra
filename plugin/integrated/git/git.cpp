@@ -123,12 +123,14 @@ static int refuse_busy() {
 // again after the callback), and one that closed the repository or let go of the last reference to it freed the index under the walk.
 // While the callback can run, the methods that change the index refuse with GIT_ELOCKED, and the index, its repository and this
 // object are held until the walk ends.
+// The payload is copied first: its copy can throw std::bad_alloc (no memory left), which left this object marked busy for good (every
+// later change to the index refused with GIT_ELOCKED) and it and the handle held for good. Nothing is taken when it throws.
 nvgt_git_repository_handle* nvgt_git_repository::begin_callback_operation(asIScriptFunction* callback, const std::string& payload) {
+	match_callback_payload = payload;
 	add_ref();
 	handle->add_ref();
 	busy = true;
 	match_callback = callback;
-	match_callback_payload = payload;
 	return handle;
 }
 void nvgt_git_repository::end_callback_operation(nvgt_git_repository_handle* h) {
@@ -143,6 +145,17 @@ static int release_args(int ret, CScriptArray* paths, asIScriptFunction* callbac
 	if (paths) paths->Release();
 	if (callback) callback->Release();
 	return ret;
+}
+// Starts add_all(), update_all() or remove_all() with a callback (see begin_callback_operation). When that throws (std::bad_alloc), the
+// list of paths and the arguments are let go of before the exception goes on to the script: they were never let go of.
+nvgt_git_repository_handle* nvgt_git_repository::begin_callback_walk(git_strarray& paths_list, CScriptArray* paths, asIScriptFunction* match_callback, const std::string& match_callback_payload) {
+	try {
+		return begin_callback_operation(match_callback, match_callback_payload);
+	} catch (...) {
+		free(paths_list.strings);
+		release_args(0, paths, match_callback);
+		throw;
+	}
 }
 int nvgt_git_repository::add(const std::string& path) {
 	if (!index) return GIT_ERROR;
@@ -165,7 +178,7 @@ int nvgt_git_repository::add_all_cb(CScriptArray* paths, int flags, asIScriptFun
 	if (busy) return release_args(refuse_busy(), paths, match_callback);
 	git_strarray paths_list;
 	if (!as_strarray2git_strarray(paths, paths_list)) return release_args(GIT_ERROR, paths, match_callback);
-	nvgt_git_repository_handle* h = begin_callback_operation(match_callback, match_callback_payload);
+	nvgt_git_repository_handle* h = begin_callback_walk(paths_list, paths, match_callback, match_callback_payload);
 	int ret = git_index_add_all(h->index, &paths_list, flags, match_callback ? nvgt_git_default_match_callback : NULL, this);
 	end_callback_operation(h);
 	free(paths_list.strings);
@@ -192,7 +205,7 @@ int nvgt_git_repository::remove_all_cb(CScriptArray* paths, asIScriptFunction* m
 	if (busy) return release_args(refuse_busy(), paths, match_callback);
 	git_strarray paths_list;
 	if (!as_strarray2git_strarray(paths, paths_list)) return release_args(GIT_ERROR, paths, match_callback);
-	nvgt_git_repository_handle* h = begin_callback_operation(match_callback, match_callback_payload);
+	nvgt_git_repository_handle* h = begin_callback_walk(paths_list, paths, match_callback, match_callback_payload);
 	int ret = git_index_remove_all(h->index, &paths_list, match_callback ? nvgt_git_default_match_callback : NULL, this);
 	end_callback_operation(h);
 	free(paths_list.strings);
@@ -214,7 +227,7 @@ int nvgt_git_repository::update_all_cb(CScriptArray* paths, asIScriptFunction* m
 	if (busy) return release_args(refuse_busy(), paths, match_callback);
 	git_strarray paths_list;
 	if (!as_strarray2git_strarray(paths, paths_list)) return release_args(GIT_ERROR, paths, match_callback);
-	nvgt_git_repository_handle* h = begin_callback_operation(match_callback, match_callback_payload);
+	nvgt_git_repository_handle* h = begin_callback_walk(paths_list, paths, match_callback, match_callback_payload);
 	int ret = git_index_update_all(h->index, &paths_list, match_callback ? nvgt_git_default_match_callback : NULL, this);
 	end_callback_operation(h);
 	free(paths_list.strings);

@@ -48,6 +48,7 @@ class nvgt_git_repository {
 	int ref_count;
 	bool busy; // add_all(), update_all() or remove_all() is running a script callback, see begin_callback_operation()
 	nvgt_git_repository_handle* begin_callback_operation(asIScriptFunction* match_callback, const std::string& match_callback_payload);
+	nvgt_git_repository_handle* begin_callback_walk(git_strarray& paths_list, CScriptArray* paths, asIScriptFunction* match_callback, const std::string& match_callback_payload); // see git.cpp
 	void end_callback_operation(nvgt_git_repository_handle* h);
 public:
 	asIScriptFunction* match_callback;
