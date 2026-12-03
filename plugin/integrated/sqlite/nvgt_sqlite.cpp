@@ -107,14 +107,19 @@ std::string sqlite3statement::get_expanded_sql_statement() { return stdstr(sqlit
 std::string sqlite3statement::get_sql_statement() { return stdstr(sqlite3_sql(statement)); }
 int sqlite3statement::get_column_count() { return sqlite3_column_count(statement); }
 int sqlite3statement::get_bind_param_count() { return sqlite3_bind_parameter_count(statement); }
-int sqlite3statement::bind_blob(int index, const std::string& val, bool transient) { return sqlite3_bind_blob(statement, index, (void*)&val[0], val.size(), (transient ? SQLITE_TRANSIENT : SQLITE_STATIC)); }
+// A value is always bound as a copy (SQLITE_TRANSIENT), whatever transient says: with SQLITE_STATIC sqlite kept the address of the
+// script's string, which a temporary (an expression, a number or a literal converted to a string) or a later change to the variable
+// freed before the statement ran, and the statement read freed memory. A string left as it was until the statement ran gives the same
+// result either way. The size is passed whole: past 2^31 bytes it was cut to an int (bind_text then read only up to the first null
+// byte, or bound part of the string), and sqlite now refuses such a value (SQLITE_TOOBIG) as too long.
+int sqlite3statement::bind_blob(int index, const std::string& val, bool transient) { return sqlite3_bind_blob64(statement, index, val.data(), val.size(), SQLITE_TRANSIENT); }
 int sqlite3statement::bind_double(int index, double val) { return sqlite3_bind_double(statement, index, val); }
 int sqlite3statement::bind_int(int index, int val) { return sqlite3_bind_int(statement, index, val); }
 int sqlite3statement::bind_int64(int index, asINT64 val) { return sqlite3_bind_int64(statement, index, val); }
 int sqlite3statement::bind_null(int index) { return sqlite3_bind_null(statement, index); }
 int sqlite3statement::bind_param_index(const std::string& name) { return sqlite3_bind_parameter_index(statement, name.c_str()); }
 std::string sqlite3statement::bind_param_name(int index) { return stdstr(sqlite3_bind_parameter_name(statement, index)); }
-int sqlite3statement::bind_text(int index, const std::string& val, bool transient) { return sqlite3_bind_text(statement, index, val.c_str(), val.size(), (transient ? SQLITE_TRANSIENT : SQLITE_STATIC)); }
+int sqlite3statement::bind_text(int index, const std::string& val, bool transient) { return sqlite3_bind_text64(statement, index, val.data(), val.size(), SQLITE_TRANSIENT, SQLITE_UTF8); } // See bind_blob.
 int sqlite3statement::clear_bindings() { return sqlite3_clear_bindings(statement); }
 std::string sqlite3statement::column_blob(int index) { return stdstr((const char*)sqlite3_column_blob(statement, index), column_bytes(index)); }
 int sqlite3statement::column_bytes(int index) { return sqlite3_column_bytes(statement, index); }
@@ -134,13 +139,14 @@ void sqlite3context::release() {
 	if (asAtomicDec(ref_count) < 1)
 		delete this;
 }
-void sqlite3context::set_blob(const std::string& val, bool transient) { sqlite3_result_blob(c, (void*)&val[0], val.size(), (transient ? SQLITE_TRANSIENT : SQLITE_STATIC)); }
+// Copied, as a bound value is, see sqlite3statement::bind_blob.
+void sqlite3context::set_blob(const std::string& val, bool transient) { sqlite3_result_blob64(c, val.data(), val.size(), SQLITE_TRANSIENT); }
 void sqlite3context::set_double(double val) { sqlite3_result_double(c, val); }
 void sqlite3context::set_error(const std::string& errormsg, int errorcode) { sqlite3_result_error(c, errormsg.c_str(), errormsg.size()); sqlite3_result_error_code(c, errorcode); }
 void sqlite3context::set_int(int val) { sqlite3_result_int(c, val); }
 void sqlite3context::set_int64(asINT64 val) { sqlite3_result_int64(c, val); }
 void sqlite3context::set_null() { sqlite3_result_null(c); }
-void sqlite3context::set_text(const std::string& val, bool transient) { sqlite3_result_text(c, val.c_str(), val.size(), (transient ? SQLITE_TRANSIENT : SQLITE_STATIC)); }
+void sqlite3context::set_text(const std::string& val, bool transient) { sqlite3_result_text64(c, val.data(), val.size(), SQLITE_TRANSIENT, SQLITE_UTF8); }
 
 sqlite3value::sqlite3value(sqlite3_value* val) : ref_count(1), v(val) {}
 void sqlite3value::add_ref() {
