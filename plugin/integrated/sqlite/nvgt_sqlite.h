@@ -11,6 +11,8 @@
 */
 
 #pragma once
+#include <atomic>
+#include <memory>
 #include <string>
 #include "../../src/nvgt_plugin.h"
 #include <scriptarray.h>
@@ -18,10 +20,16 @@
 #include "sqlite3exts.h"
 
 class sqlite3DB;
+// What the authorizer is given instead of the database object, shared by the object and the statements prepared through it, see
+// sqlite_authorizer_callback in nvgt_sqlite.cpp.
+struct sqlite3db_link {
+	std::atomic<sqlite3DB*> owner;
+};
 class sqlite3statement {
 	int ref_count;
 public:
 	sqlite3_stmt* statement;
+	std::shared_ptr<sqlite3db_link> link; // Of the database object it was prepared through, if any.
 	sqlite3statement(sqlite3_stmt* s);
 	void add_ref();
 	void release();
@@ -86,6 +94,7 @@ public:
 	asIScriptFunction* authorizer;
 	std::string authorizer_user_data;
 	sqlite3* db;
+	std::shared_ptr<sqlite3db_link> link;
 	sqlite3DB();
 	sqlite3DB(const std::string& filename, int mode = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
 	void add_ref();

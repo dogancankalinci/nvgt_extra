@@ -10,6 +10,7 @@
  * 3. This notice may not be removed or altered from any source distribution.
 */
 
+#include <exception>
 #include "nvgt_sqlite.h"
 #include "pack.h"
 // Before this became a plugin it used to support obfuscation of angelscript function signatures, replace the below macro to reenable that.
@@ -31,6 +32,53 @@ void init_sqlite() {
 	sqlite_started = true;
 }
 
+// A call into sqlite that can run the authorizer, a script function, on this thread: preparing a statement, sqlite3_exec() (which prepares
+// each of its statements) and a step (which prepares its statement again when it has expired or its schema changed). The innermost is
+// first. sqlite goes on using the connection once the authorizer returns, which can close() the database or let go of the last reference
+// to it: sqlite3_close_v2() then freed the connection under sqlite3_prepare_v2() (nothing holds a connection whose first statement is
+// still being prepared), which went on with it. The connection is now closed once the outermost of these calls using it on this thread has
+// returned. A C++ exception thrown in a callback (std::bad_alloc copying a string) went on through sqlite's own code, written in C,
+// which has no clean up for it: the connection was left locked by this thread with the statement half prepared (and leaked once closed),
+// or the call ended in std::terminate() where that code has no unwind information. The callback keeps it here and returns a failure, and
+// the call throws it once sqlite has returned.
+struct sqlite_call;
+static thread_local sqlite_call* t_sqlite_calls = nullptr;
+struct sqlite_call {
+	sqlite3* conn;
+	sqlite3DB* owner; // Held for the call (the authorizer can let go of it), null for a statement's step.
+	sqlite_call* outer;
+	bool close_after;
+	std::exception_ptr error;
+	sqlite_call(sqlite3* c, sqlite3DB* o) : conn(c), owner(o), outer(t_sqlite_calls), close_after(false) {
+		if (owner) owner->add_ref();
+		t_sqlite_calls = this;
+	}
+	~sqlite_call() {
+		t_sqlite_calls = outer;
+		if (close_after) sqlite3_close_v2(conn);
+		if (owner) owner->release();
+	}
+	void throw_error() {
+		if (error) std::rethrow_exception(error);
+	}
+	sqlite_call(const sqlite_call&) = delete;
+	sqlite_call& operator=(const sqlite_call&) = delete;
+};
+// Called from a callback's catch block, see sqlite_call.
+static void sqlite_callback_failed() {
+	if (t_sqlite_calls && !t_sqlite_calls->error) t_sqlite_calls->error = std::current_exception();
+}
+// Closes a connection, or has the outermost call using it on this thread close it once it returns, see sqlite_call.
+static int sqlite_close_connection(sqlite3* conn) {
+	sqlite_call* user = nullptr;
+	for (sqlite_call* c = t_sqlite_calls; c; c = c->outer) {
+		if (c->conn == conn) user = c;
+	}
+	if (!user) return sqlite3_close_v2(conn);
+	user->close_after = true;
+	return SQLITE_OK; // What sqlite3_close_v2() returns for an open connection.
+}
+
 sqlite3statement::sqlite3statement(sqlite3_stmt* s) : statement(s), ref_count(1) {}
 void sqlite3statement::add_ref() {
 	asAtomicInc(ref_count);
@@ -41,7 +89,19 @@ void sqlite3statement::release() {
 		delete this;
 	}
 }
-int sqlite3statement::step() { return sqlite3_step(statement); }
+int sqlite3statement::step() {
+	// Held for the step, which can run the authorizer (see sqlite_call): letting go of the last reference to the statement there finalized
+	// it under sqlite3_step().
+	struct statement_hold {
+		sqlite3statement* s;
+		~statement_hold() { s->release(); }
+	} hold{this};
+	add_ref();
+	sqlite_call call(sqlite3_db_handle(statement), nullptr);
+	int ret = sqlite3_step(statement);
+	call.throw_error();
+	return ret;
+}
 int sqlite3statement::reset() { return sqlite3_reset(statement); }
 std::string sqlite3statement::get_expanded_sql_statement() { return stdstr(sqlite3_expanded_sql(statement)); }
 std::string sqlite3statement::get_sql_statement() { return stdstr(sqlite3_sql(statement)); }
@@ -101,39 +161,55 @@ std::string sqlite3value::get_text() { return stdstr((const char*)sqlite3_value_
 
 
 
+// The authorizer is given the database object's link rather than the object, which can be freed while sqlite still calls the authorizer:
+// let go of in the authorizer of a statement's step (which doesn't hold the object, only the statement), the object is freed but its
+// connection is closed only once that step has returned (see sqlite_call), and the rest of the statement's preparation calls the
+// authorizer again. Once the object is gone the link reads as a database with no authorizer, as a closed one does.
 int sqlite_authorizer_callback(void* user_data, int action, const char* extra1, const char* extra2, const char* extra3, const char* extra4) {
-	sqlite3DB* db = (sqlite3DB*)user_data;
-	if (!db->authorizer) return SQLITE_ABORT;
+	sqlite3DB* db = ((sqlite3db_link*)user_data)->owner;
+	if (!db || !db->authorizer) return SQLITE_ABORT;
 	asIScriptContext* ctx = g_ScriptEngine->RequestContext();
 	if (!ctx) return SQLITE_ABORT;
-	if (ctx->Prepare(db->authorizer) < 0) {
-		g_ScriptEngine->ReturnContext(ctx);
-		return SQLITE_ABORT;
+	int ret = SQLITE_ABORT;
+	try { // See sqlite_call.
+		if (ctx->Prepare(db->authorizer) >= 0) {
+			std::string x1 = (extra1 ? extra1 : ""), x2 = (extra2 ? extra2 : ""), x3 = (extra3 ? extra3 : ""), x4 = (extra4 ? extra4 : "");
+			ctx->SetArgObject(0, &db->authorizer_user_data);
+			ctx->SetArgDWord(1, action);
+			ctx->SetArgObject(2, &x1);
+			ctx->SetArgObject(3, &x2);
+			ctx->SetArgObject(4, &x3);
+			ctx->SetArgObject(5, &x4);
+			if (ctx->Execute() == asEXECUTION_FINISHED)
+				ret = ctx->GetReturnDWord();
+		}
+	} catch (...) {
+		sqlite_callback_failed();
+		ret = SQLITE_ABORT;
 	}
-	std::string x1 = (extra1 ? extra1 : ""), x2 = (extra2 ? extra2 : ""), x3 = (extra3 ? extra3 : ""), x4 = (extra4 ? extra4 : "");
-	ctx->SetArgObject(0, &db->authorizer_user_data);
-	ctx->SetArgDWord(1, action);
-	ctx->SetArgObject(2, &x1);
-	ctx->SetArgObject(3, &x2);
-	ctx->SetArgObject(4, &x3);
-	ctx->SetArgObject(5, &x4);
-	if (ctx->Execute() != asEXECUTION_FINISHED) {
-		g_ScriptEngine->ReturnContext(ctx);
-		return SQLITE_ABORT;
-	}
-	int ret = ctx->GetReturnDWord();
 	g_ScriptEngine->ReturnContext(ctx);
 	return ret;
 }
 int sqlite3exec_callback(void* user, int colc, char** colvs, char** colns) {
 	if (!user) return SQLITE_OK;
-	CScriptArray* array = NULL;
-	CScriptArray* parent_array = (CScriptArray*)user;
-	parent_array->Resize(parent_array->GetSize() + 1);
-	array = ((CScriptArray*)(parent_array->At(parent_array->GetSize() - 1)));
-	array->Resize(colc);
-	for (int i = 0; i < colc; i++)
-		((std::string*)(array->At(i)))->assign(stdstr(colvs[i]));
+	try { // See sqlite_call.
+		CScriptArray* parent_array = (CScriptArray*)user;
+		asUINT row = parent_array->GetSize();
+		// A row the array couldn't take (Resize() raised the exception, out of memory) is left out: the last element was taken as its row
+		// and overwritten with it, or, for an empty array, the null that At() gave for it was written through; also for a row whose
+		// columns couldn't be made.
+		parent_array->Resize(row + 1);
+		if (parent_array->GetSize() != row + 1) return SQLITE_OK;
+		CScriptArray* array = (CScriptArray*)parent_array->At(row);
+		if (!array) return SQLITE_OK;
+		array->Resize(colc);
+		if (array->GetSize() != asUINT(colc)) return SQLITE_OK;
+		for (int i = 0; i < colc; i++)
+			((std::string*)(array->At(i)))->assign(stdstr(colvs[i]));
+	} catch (...) {
+		sqlite_callback_failed();
+		return 1; // sqlite3_exec() stops with SQLITE_ABORT.
+	}
 	return SQLITE_OK;
 }
 typedef struct {
@@ -147,16 +223,22 @@ void sqlite3func_callback(sqlite3_context* sctx, int argc, sqlite3_value** argv)
 		sqlite3_result_error(sctx, "Unable to acquire angelscript context", -1);
 		return;
 	}
+	// The context is given back on both paths: it was never given back, and each call kept one (with a reference to the engine) for good.
 	if (ctx->Prepare(f->func) < 0) {
+		g_ScriptEngine->ReturnContext(ctx);
 		sqlite3_result_error(sctx, "Unable to prepare angelscript function", -1);
 		return;
 	}
-
+	g_ScriptEngine->ReturnContext(ctx);
 }
 
 
-sqlite3DB::sqlite3DB() : db(NULL), authorizer(NULL), ref_count(1) { init_sqlite(); }
-sqlite3DB::sqlite3DB(const std::string& filename, int mode) : db(NULL), authorizer(NULL), ref_count(1) {
+sqlite3DB::sqlite3DB() : db(NULL), authorizer(NULL), ref_count(1), link(std::make_shared<sqlite3db_link>()) {
+	link->owner = this;
+	init_sqlite();
+}
+sqlite3DB::sqlite3DB(const std::string& filename, int mode) : db(NULL), authorizer(NULL), ref_count(1), link(std::make_shared<sqlite3db_link>()) {
+	link->owner = this;
 	open(filename, mode);
 }
 void sqlite3DB::add_ref() {
@@ -164,22 +246,24 @@ void sqlite3DB::add_ref() {
 }
 void sqlite3DB::release() {
 	if (asAtomicDec(ref_count) < 1) {
-		if (db) sqlite3_close_v2(db);
+		link->owner = nullptr; // See sqlite_authorizer_callback.
+		if (db) sqlite_close_connection(db);
 		if (authorizer) authorizer->Release();
 		delete this;
 	}
 }
 int sqlite3DB::close() {
 	int ret = -1;
-	if (authorizer) {
-		authorizer->Release();
+	// Taken out before it is let go of: its destructor (a delegate's object) can call close() again, which let go of it a second time.
+	if (asIScriptFunction* auth = authorizer) {
 		authorizer = NULL;
+		auth->Release();
 	}
 	if (db) {
 		// Closed with sqlite3_close_v2(), as release() closes it: with a statement still alive (a sqlite3statement the script holds),
 		// sqlite3_close() refused with SQLITE_BUSY and the connection was let go of here open, until the program ended (its file stayed
 		// open and couldn't be deleted). It now closes once its last statement is finalized.
-		ret = sqlite3_close_v2(db);
+		ret = sqlite_close_connection(db); // In the authorizer of a call using it, once that call has returned, see sqlite_call.
 		db = NULL;
 	}
 	return ret;
@@ -193,27 +277,68 @@ sqlite3statement* sqlite3DB::prepare(const std::string& statement, int* statemen
 	sqlite3_stmt* st = NULL;
 	const char* tail = NULL;
 	if (!db) return NULL;
-	int err = sqlite3_prepare_v2(db, statement.c_str(), statement.size(), &st, &tail);
+	std::shared_ptr<sqlite3db_link> statement_link = link; // Taken first: the authorizer can let go of this object, see sqlite_call.
+	int err;
+	{
+		sqlite_call call(db, this);
+		err = sqlite3_prepare_v2(db, statement.c_str(), statement.size(), &st, &tail);
+		if (call.error) sqlite3_finalize(st);
+		call.throw_error();
+	}
 	if (err != SQLITE_OK) return nullptr;
 	sqlite3statement* ret = NULL;
-	if (st)
-		ret = new sqlite3statement(st);
+	if (st) {
+		try {
+			ret = new sqlite3statement(st);
+		} catch (...) {
+			sqlite3_finalize(st); // Was never finalized.
+			throw;
+		}
+		ret->link = statement_link;
+	}
 	if (tail && statement_tail)
 		*statement_tail = (tail - statement.c_str());
 	return ret;
 }
 int sqlite3DB::execute(const std::string& statements, CScriptArray* results) {
-	return sqlite3_exec(db, statements.c_str(), (results ? sqlite3exec_callback : NULL), results, NULL);
+	// The array is this function's to let go of (AngelScript passes a handle argument with a reference of its own): it never was, so every
+	// array given here stayed, with all its rows, for good.
+	struct results_hold {
+		CScriptArray* a;
+		~results_hold() {
+			if (a) a->Release();
+		}
+	} hold{results};
+	sqlite_call call(db, this);
+	int ret = sqlite3_exec(db, statements.c_str(), (results ? sqlite3exec_callback : NULL), results, NULL);
+	call.throw_error();
+	return ret;
 }
 asINT64 sqlite3DB::get_rows_changed() { return db ? sqlite3_changes(db) : 0; }
 asINT64 sqlite3DB::get_total_rows_changed() { return db ? sqlite3_total_changes(db) : 0; }
 int sqlite3DB::limit(int id, int val) { return db ? sqlite3_limit(db, id, val) : -1; }
 int sqlite3DB::set_authorizer(asIScriptFunction* auth, const std::string& user_data) {
-	if (!db) return -1;
-	if (authorizer) authorizer->Release();
+	// The function is this function's to let go of, as the array is execute()'s: it was kept for good when no database was open, or the
+	// user data couldn't be copied.
+	if (!db) {
+		if (auth) auth->Release();
+		return -1;
+	}
+	std::string data;
+	try {
+		data = user_data;
+	} catch (...) {
+		if (auth) auth->Release();
+		throw;
+	}
+	// The previous function is let go of last: it was let go of before the new one was stored, and its destructor (a delegate's object)
+	// calling set_authorizer() or close() let go of it a second time.
+	asIScriptFunction* previous = authorizer;
 	authorizer = auth;
-	authorizer_user_data = user_data;
-	return sqlite3_set_authorizer(db, (auth ? sqlite_authorizer_callback : NULL), this);
+	authorizer_user_data.swap(data);
+	int ret = sqlite3_set_authorizer(db, (auth ? sqlite_authorizer_callback : NULL), link.get());
+	if (previous) previous->Release();
+	return ret;
 }
 asINT64 sqlite3DB::get_last_insert_rowid() { return db ? sqlite3_last_insert_rowid(db) : 0; }
 void sqlite3DB::set_last_insert_rowid(asINT64 val) { if (db) sqlite3_set_last_insert_rowid(db, val); }
